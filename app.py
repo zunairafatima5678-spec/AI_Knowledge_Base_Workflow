@@ -11,7 +11,7 @@ from typing import List, Optional
 import psycopg2
 import streamlit as st
 from dotenv import load_dotenv
-from groq import Groq
+#from groq import Groq
 from pypdf import PdfReader, PdfWriter
 from google import genai
 from google.genai import types
