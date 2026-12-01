@@ -1,9 +1,8 @@
-
 streamlit
 psycopg2-binary
 pgvector
-groq
 sentence-transformers
 pypdf
 python-dotenv
 google-genai
+fonttools
