@@ -1170,26 +1170,27 @@ question = st.text_input(
 
 import requests
 if st.button("Get Answer", type="primary") and question.strip():
-    try:
-        with st.spinner():
+    if not N8N_CHAT_WEBHOOK_URL:
+        st.error("N8N_CHAT_WEBHOOK_URL is not set.")
+    elif not selected_doc:
+        st.error("No document selected.")
+    else:
+        try:
             response = requests.post(
-    N8N_CHAT_WEBHOOK_URL,
-    json={
-        "chatInput": question,
-        "question": question,
-        "pdf_name": selected_doc[1] if selected_doc else "",
-        "doc_id": int(selected_doc_id) if selected_doc_id else None,
-        "filename": selected_doc[1] if selected_doc else ""
-    },
-    timeout=300
-)
+                N8N_CHAT_WEBHOOK_URL,
+                json={
+                    "chatInput": question,
+                    "question": question,
+                    "pdf_name": selected_doc[1] if selected_doc else "",
+                    "doc_id": int(selected_doc_id) if selected_doc_id else None,
+                    "filename": selected_doc[1] if selected_doc else ""
+                },
+                timeout=300
+            )
             response.raise_for_status()
             data = response.json()
-
-        answer = data.get("output") or data.get("answer") or data.get("text") or str(data)
-
-        st.markdown("### ✅ Answer")
-        st.write(answer)
-
-    except Exception as error:
-        st.error(f"Question answering failed: {str(error)[:400]}")
+            answer = data.get("output") or data.get("answer") or data.get("text") or str(data)
+            st.markdown("### ✅ Answer")
+            st.write(answer)
+        except requests.exceptions.RequestException as e:
+            st.error(f"Request failed: {str(e)}")
