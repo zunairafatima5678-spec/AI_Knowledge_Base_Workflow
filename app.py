@@ -53,12 +53,12 @@ DB_CONFIG = {
 GEMINI_MODEL = "gemini-embedding-001"
 EMBEDDING_DIMENSIONS = 3072
 LLM_MODEL = "gemini-3.5-flash-lite"
-CHUNK_SIZE = 500
-CHUNK_OVERLAP = 50
-TOP_K = 6
-EMBEDDING_BATCH_SIZE = 10
+CHUNK_SIZE = 1500
+CHUNK_OVERLAP = 150
+TOP_K = 15
+EMBEDDING_BATCH_SIZE = 20
 EMBEDDING_RETRY_ATTEMPTS = 5
-EMBEDDING_BATCH_DELAY_SECONDS = 1.2
+EMBEDDING_BATCH_DELAY_SECONDS = 4.5
 APP_VECTOR_TABLE = "document_chunks_gemini_3072"
 N8N_VECTOR_TABLE = "n8n_vectors_gemini_3072"
 N8N_UPLOAD_WEBHOOK_URL = get_secret("N8N_UPLOAD_WEBHOOK_URL", "")
@@ -1014,12 +1014,15 @@ def upload_pdf_in_batches(file_bytes: bytes, filename: str) -> int:
         time.sleep(BATCH_DELAY_SECONDS) 
     progress.empty()
     return total_pages
-#import uuid
+
+CHUNK_SIZE = 1500
+CHUNK_OVERLAP = 150
+EMBEDDING_BATCH_SIZE = 20
+EMBEDDING_BATCH_DELAY_SECONDS = 4.5
 
 def ingest_pdf_direct(file_bytes: bytes, filename: str) -> int:
     reader = PdfReader(io.BytesIO(file_bytes))
     total_pages = len(reader.pages)
-    delete_n8n_chunks(filename)  # purana adhura data saaf
 
     chunks = []
     for c in chunk_pdf_pages(reader):
@@ -1031,12 +1034,22 @@ def ingest_pdf_direct(file_bytes: bytes, filename: str) -> int:
     if not chunks:
         raise ValueError("PDF mein readable text nahi mila.")
 
-    progress = st.sidebar.progress(0.0, text="Embedding...")
     conn = get_db_connection()
     cur = conn.cursor()
-    STEP = 50
+    cur.execute(
+        "SELECT COUNT(*) FROM n8n_vectors_gemini_3072 WHERE metadata->>'source' = %s",
+        (filename,)
+    )
+    already_done = cur.fetchone()[0] or 0
+    if already_done >= len(chunks):
+        cur.close()
+        conn.close()
+        return len(chunks)
+
+    progress = st.sidebar.progress(already_done / len(chunks), text=f"Resuming from {already_done}/{len(chunks)}...")
+    STEP = 20
     try:
-        for s in range(0, len(chunks), STEP):
+        for s in range(already_done, len(chunks), STEP):
             part = chunks[s:s + STEP]
             embs = get_embeddings_batch([c["content"] for c in part])
             for c, e in zip(part, embs):
@@ -1054,16 +1067,17 @@ def ingest_pdf_direct(file_bytes: bytes, filename: str) -> int:
             conn.commit()
             done = min(s + STEP, len(chunks))
             progress.progress(done / len(chunks), text=f"Chunks {done}/{len(chunks)} done")
+            time.sleep(EMBEDDING_BATCH_DELAY_SECONDS)
     except Exception:
         conn.rollback()
         cur.close()
         conn.close()
-        delete_n8n_chunks(filename)  # adhura data na rahe
         raise
     cur.close()
     conn.close()
     progress.empty()
     return len(chunks)
+
 import requests
 if uploaded_file is not None and st.sidebar.button("Ingest PDF", type="primary"):
     try:
@@ -1176,21 +1190,55 @@ if st.button("Get Answer", type="primary") and question.strip():
         st.error("No document selected.")
     else:
         try:
-            response = requests.post(
-                N8N_CHAT_WEBHOOK_URL,
-                json={
-                    "chatInput": question,
-                    "question": question,
-                    "pdf_name": selected_doc[1] if selected_doc else "",
-                    "doc_id": int(selected_doc_id) if selected_doc_id else None,
-                    "filename": selected_doc[1] if selected_doc else ""
-                },
-                timeout=300
-            )
-            response.raise_for_status()
-            data = response.json()
-            answer = data.get("output") or data.get("answer") or data.get("text") or str(data)
+            with st.spinner("Searching selected PDF and generating answer..."):
+                response = requests.post(
+                    N8N_CHAT_WEBHOOK_URL,
+                    json={
+                        "chatInput": question,
+                        "question": question,
+                        "pdf_name": selected_doc[1] if selected_doc else "",
+                        "doc_id": int(selected_doc_id) if selected_doc_id else None,
+                        "filename": selected_doc[1] if selected_doc else ""
+                    },
+                    timeout=300
+                )
+                response.raise_for_status()
+                data = response.json()
+                answer = data.get("output") or data.get("answer") or data.get("text") or str(data)
+
             st.markdown("### ✅ Answer")
             st.write(answer)
+            try:
+                q_emb = get_embedding(question, task_type="RETRIEVAL_QUERY")
+                q_vec = vector_literal(q_emb)
+                conn = get_db_connection()
+                cur = conn.cursor()
+                cur.execute(
+                    f"""
+                    SELECT text, metadata, embedding <=> %s::vector AS distance
+                    FROM {N8N_VECTOR_TABLE}
+                    WHERE metadata->>'source' = %s
+                    ORDER BY distance
+                    LIMIT 4
+                    """,
+                    (q_vec, selected_doc[1])
+                )
+                source_rows = cur.fetchall()
+                cur.close()
+                conn.close()
+
+                if source_rows:
+                    with st.expander("📄 Source Chunks & Page Numbers", expanded=True):
+                        for idx, (chunk_text_val, meta, dist) in enumerate(source_rows, start=1):
+                            meta = meta if isinstance(meta, dict) else {}
+                            src_file = meta.get("source", selected_doc[1])
+                            page_num = meta.get("page_number", "N/A")
+                            st.markdown(f"**Chunk {idx}** — 📁 `{src_file}` | 📖 **Page:** `{page_num}`")
+                            st.caption(chunk_text_val[:350] + ("..." if len(chunk_text_val) > 350 else ""))
+                            if idx < len(source_rows):
+                                st.divider()
+            except Exception:
+                pass
+
         except requests.exceptions.RequestException as e:
             st.error(f"Request failed: {str(e)}")
