@@ -1104,7 +1104,6 @@ question = st.text_input(
     "Enter your question",
     placeholder="Example: What was the total revenue in 2023?"
 )
-
 import requests
 if st.button("Get Answer", type="primary") and question.strip():
     if not N8N_CHAT_WEBHOOK_URL:
@@ -1131,6 +1130,9 @@ if st.button("Get Answer", type="primary") and question.strip():
 
             st.markdown("### ✅ Answer")
             st.write(answer)
+
+            # --- SOURCE OF CHUNK & PAGE NUMBER DISPLAY (Local + Cloud Compatible) ---
+            source_rows = []
             try:
                 q_emb = get_embedding(question, task_type="RETRIEVAL_QUERY")
                 q_vec = vector_literal(q_emb)
@@ -1138,30 +1140,52 @@ if st.button("Get Answer", type="primary") and question.strip():
                 cur = conn.cursor()
                 cur.execute(
                     f"""
-                    SELECT text, metadata, embedding <=> %s::vector AS distance
+                    SELECT text, metadata
                     FROM {N8N_VECTOR_TABLE}
                     WHERE metadata->>'source' = %s
-                    ORDER BY distance
+                    ORDER BY embedding <=> %s::vector
                     LIMIT 4
                     """,
-                    (q_vec, selected_doc[1])
+                    (selected_doc[1], q_vec)
                 )
                 source_rows = cur.fetchall()
                 cur.close()
                 conn.close()
-
-                if source_rows:
-                    with st.expander("📄 Source Chunks & Page Numbers", expanded=True):
-                        for idx, (chunk_text_val, meta, dist) in enumerate(source_rows, start=1):
-                            meta = meta if isinstance(meta, dict) else {}
-                            src_file = meta.get("source", selected_doc[1])
-                            page_num = meta.get("page_number", "N/A")
-                            st.markdown(f"**Chunk {idx}** — 📁 `{src_file}` | 📖 **Page:** `{page_num}`")
-                            st.caption(chunk_text_val[:350] + ("..." if len(chunk_text_val) > 350 else ""))
-                            if idx < len(source_rows):
-                                st.divider()
             except Exception:
-                pass
+                # Streamlit Cloud fallback (jab local Ollama available na ho)
+                try:
+                    keywords = [
+                        w for w in re.findall(r"\b[a-zA-Z0-9]{4,}\b", question)
+                        if w.lower() not in {"what", "when", "where", "which", "were", "have", "from", "with", "that", "this", "about"}
+                    ]
+                    search_word = f"%{keywords[0]}%" if keywords else "%"
+                    conn = get_db_connection()
+                    cur = conn.cursor()
+                    cur.execute(
+                        f"""
+                        SELECT text, metadata
+                        FROM {N8N_VECTOR_TABLE}
+                        WHERE metadata->>'source' = %s AND text ILIKE %s
+                        LIMIT 4
+                        """,
+                        (selected_doc[1], search_word)
+                    )
+                    source_rows = cur.fetchall()
+                    cur.close()
+                    conn.close()
+                except Exception:
+                    pass
+
+            if source_rows:
+                with st.expander("📄 Source Chunks & Page Numbers", expanded=True):
+                    for idx, (chunk_text_val, meta) in enumerate(source_rows, start=1):
+                        meta = meta if isinstance(meta, dict) else {}
+                        src_file = meta.get("source", selected_doc[1])
+                        page_num = meta.get("page_number", "N/A")
+                        st.markdown(f"**Chunk {idx}** — 📁 `{src_file}` | 📖 **Page:** `{page_num}`")
+                        st.caption(chunk_text_val[:350] + ("..." if len(chunk_text_val) > 350 else ""))
+                        if idx < len(source_rows):
+                            st.divider()
 
         except requests.exceptions.RequestException as e:
             st.error(f"Request failed: {str(e)}")
