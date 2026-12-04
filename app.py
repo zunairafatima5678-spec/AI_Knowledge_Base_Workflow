@@ -34,11 +34,12 @@ def get_secret(key, default=None):
     if value not in (None, ""):
         return value
     return default
-GEMINI_API_KEY = (
 
+GEMINI_API_KEY = (
     get_secret("GEMINI_API_KEY")
     or get_secret("GOOGLE_API_KEY")
 )
+
 DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
 DB_CONFIG = {
     "host": get_secret("DB_HOST", "127.0.0.1"),
@@ -50,17 +51,18 @@ DB_CONFIG = {
     "sslmode": "require",
 }
 
-GEMINI_MODEL = "gemini-embedding-001"
-EMBEDDING_DIMENSIONS = 3072
+OLLAMA_BASE_URL = get_secret("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+OLLAMA_EMBED_MODEL = "nomic-embed-text"
+EMBEDDING_DIMENSIONS = 768
 LLM_MODEL = "gemini-3.5-flash-lite"
 CHUNK_SIZE = 1500
 CHUNK_OVERLAP = 150
 TOP_K = 15
-EMBEDDING_BATCH_SIZE = 20
-EMBEDDING_RETRY_ATTEMPTS = 5
-EMBEDDING_BATCH_DELAY_SECONDS = 4.5
-APP_VECTOR_TABLE = "document_chunks_gemini_3072"
-N8N_VECTOR_TABLE = "n8n_vectors_gemini_3072"
+EMBEDDING_BATCH_SIZE = 25
+EMBEDDING_RETRY_ATTEMPTS = 3
+EMBEDDING_BATCH_DELAY_SECONDS = 0.1
+APP_VECTOR_TABLE = "document_chunks_ollama_768"
+N8N_VECTOR_TABLE = "n8n_vectors_ollama_768"
 N8N_UPLOAD_WEBHOOK_URL = get_secret("N8N_UPLOAD_WEBHOOK_URL", "")
 N8N_CHAT_WEBHOOK_URL = get_secret("N8N_CHAT_WEBHOOK_URL", "")
 
@@ -72,10 +74,9 @@ st.set_page_config(
 
 def load_css():
     css_path = os.path.join(
-      os.path.dirname(os.path.abspath(__file__)),
+        os.path.dirname(os.path.abspath(__file__)),
         "style.css"
     )
-
     if os.path.exists(css_path):
         with open(css_path, "r", encoding="utf-8") as css_file:
             st.markdown(
@@ -122,20 +123,17 @@ def get_embedding(
 ) -> List[float]:
     if not text or not text.strip():
         raise ValueError("Cannot embed empty text.")
-    response = gemini_client.models.embed_content(
-        model=GEMINI_MODEL,
-        contents=text,
-        config=types.EmbedContentConfig(
-            task_type=task_type,
-            output_dimensionality=EMBEDDING_DIMENSIONS
-        )
+    response = requests.post(
+        f"{OLLAMA_BASE_URL}/api/embed",
+        json={"model": OLLAMA_EMBED_MODEL, "input": text},
+        timeout=120
     )
-
-    embedding = response.embeddings[0].values
+    response.raise_for_status()
+    embedding = response.json()["embeddings"][0]
 
     if len(embedding) != EMBEDDING_DIMENSIONS:
         raise ValueError(
-            f"Gemini returned {len(embedding)} dimensions "
+            f"Ollama returned {len(embedding)} dimensions "
             f"instead of {EMBEDDING_DIMENSIONS}."
         )
     return embedding
@@ -144,7 +142,7 @@ def get_embeddings_batch(
     texts: List[str],
     task_type: str = "RETRIEVAL_DOCUMENT"
 ) -> List[List[float]]:
-    """Create Gemini embeddings in small batches with 429-aware retries."""
+    """Create local Ollama embeddings in fast batches with zero rate limits."""
     if not texts:
         return []
     if any(not isinstance(item, str) or not item.strip() for item in texts):
@@ -158,18 +156,16 @@ def get_embeddings_batch(
 
         for attempt in range(EMBEDDING_RETRY_ATTEMPTS):
             try:
-                response = gemini_client.models.embed_content(
-                    model=GEMINI_MODEL,
-                    contents=batch,
-                    config=types.EmbedContentConfig(
-                        task_type=task_type,
-                        output_dimensionality=EMBEDDING_DIMENSIONS
-                    )
+                response = requests.post(
+                    f"{OLLAMA_BASE_URL}/api/embed",
+                    json={"model": OLLAMA_EMBED_MODEL, "input": batch},
+                    timeout=300
                 )
-                batch_embeddings = [item.values for item in response.embeddings]
+                response.raise_for_status()
+                batch_embeddings = response.json()["embeddings"]
                 if len(batch_embeddings) != len(batch):
                     raise RuntimeError(
-                        "Gemini returned an unexpected number of embeddings."
+                        "Ollama returned an unexpected number of embeddings."
                     )
                 for embedding in batch_embeddings:
                     if len(embedding) != EMBEDDING_DIMENSIONS:
@@ -179,60 +175,51 @@ def get_embeddings_batch(
                 break
             except Exception as error:
                 last_error = error
-                message = str(error).lower()
-                is_rate_limit = (
-                    "429" in message
-                    or "resource_exhausted" in message
-                    or "quota exceeded" in message
-                )
-                if not is_rate_limit or attempt == EMBEDDING_RETRY_ATTEMPTS - 1:
+                if attempt == EMBEDDING_RETRY_ATTEMPTS - 1:
                     raise
-
-                retry_match = re.search(r"retry in ([0-9.]+)s", message)
-                wait_seconds = (
-                    float(retry_match.group(1))
-                    if retry_match else min(5 * (2 ** attempt), 60)
-                )
-                wait_seconds = min(max(wait_seconds, 2), 65)
-                st.info(
-                    f"Gemini rate limit reached. Retrying in "
-                    f"{int(wait_seconds)} seconds..."
-                )
-                time.sleep(wait_seconds)
+                time.sleep(2)
 
         if last_error is not None:
             raise last_error
         if start + EMBEDDING_BATCH_SIZE < len(texts):
             time.sleep(EMBEDDING_BATCH_DELAY_SECONDS)
     return all_embeddings
-
 def ensure_database_schema():
-    conn = psycopg2.connect(
-        host=os.getenv("DB_HOST"),
-        port=int(os.getenv("DB_PORT", "5432")),
-        dbname=os.getenv("DB_NAME"),
-        user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASSWORD"),
-        sslmode="require",
-        connect_timeout=10,
-    )
+    conn = get_db_connection()
     cur = conn.cursor()
     try:
         cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS n8n_vectors_ollama_768 (
+                id UUID PRIMARY KEY,
+                text TEXT,
+                metadata JSONB,
+                embedding vector(768)
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS document_chunks_ollama_768 (
+                id SERIAL PRIMARY KEY,
+                document_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,
+                chunk_index INTEGER,
+                page_number INTEGER,
+                content TEXT,
+                embedding vector(768),
+                UNIQUE(document_id, chunk_index)
+            );
+        """)
         conn.commit()
     finally:
         cur.close()
         conn.close()
-
+        ensure_database_schema()
 def chunk_text(text: str) -> List[str]:
-
     chunks = []
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return chunks
 
     start = 0
-
     while start < len(text):
         end = start + CHUNK_SIZE
         chunks.append(text[start:end])
@@ -241,9 +228,7 @@ def chunk_text(text: str) -> List[str]:
             break
         start = end - CHUNK_OVERLAP
     return chunks
-
 def chunk_pdf_pages(reader):
-
     result = []
     chunk_index = 0
 
@@ -256,16 +241,13 @@ def chunk_pdf_pages(reader):
                 "page_number": page_number,
                 "content": chunk
             })
-
             chunk_index += 1
 
     return result
-
 def get_or_create_company(
     cur,
     company_name: str
 ) -> int:
-
     cur.execute(
         """
         SELECT id
@@ -281,7 +263,7 @@ def get_or_create_company(
 
     cur.execute(
         """
-        INSERT INTO companies (company_name)
+INSERT INTO companies (company_name)
         VALUES (%s)
         RETURNING id
         """,
@@ -355,7 +337,6 @@ def save_pdf_to_db(
     full_text: str,
     insights: Optional[dict] = None
 ):
-
     file_hash = hashlib.sha256(
         full_text.encode("utf-8")
     ).hexdigest()
@@ -363,16 +344,13 @@ def save_pdf_to_db(
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-
         cur.execute(
             """
             SELECT id
             FROM documents
             WHERE file_hash = %s
             """,
-
             (file_hash,)
-
         )
 
         if cur.fetchone():
@@ -395,28 +373,23 @@ def save_pdf_to_db(
             )
             VALUES (%s, %s, %s, %s, 'processing')
             RETURNING id
-
             """,
-
             (
                 company_id,
                 filename,
                 file_hash,
                 total_pages
             )
-
         )
 
         document_id = cur.fetchone()[0]
         texts = [item["content"] for item in chunks]
         embeddings = get_embeddings_batch(
-
             texts,
             task_type="RETRIEVAL_DOCUMENT"
         )
 
         for item, embedding in zip(chunks, embeddings):
-
             cur.execute(
                 f"""
                 INSERT INTO {APP_VECTOR_TABLE} (
@@ -426,11 +399,9 @@ def save_pdf_to_db(
                     content,
                     embedding
                 )
-
                 VALUES (%s, %s, %s, %s, %s::vector)
                 """,
                 (
-
                     document_id,
                     item["chunk_index"],
                     item["page_number"],
@@ -457,14 +428,12 @@ def save_pdf_to_db(
         )
 
         cur.execute(
-
             """
             UPDATE documents
             SET status = 'completed'
             WHERE id = %s
             """,
             (document_id,)
-
         )
 
         conn.commit()
@@ -472,7 +441,6 @@ def save_pdf_to_db(
     except Exception:
         conn.rollback()
         raise
-
     finally:
         cur.close()
         conn.close()
@@ -494,7 +462,6 @@ def migrate_old_chunks():
         """)
 
         old_chunks = cur.fetchall()
-
         if not old_chunks:
             return 0
         pending = []
@@ -503,14 +470,12 @@ def migrate_old_chunks():
             document_id, chunk_index, page_number, content = row
             cur.execute(
                 f"""
-
                 SELECT 1
                 FROM {APP_VECTOR_TABLE}
                 WHERE document_id = %s
                   AND chunk_index = %s
                 """,
                 (document_id, chunk_index)
-
             )
 
             if not cur.fetchone():
@@ -523,14 +488,12 @@ def migrate_old_chunks():
         embeddings = get_embeddings_batch(
             texts,
             task_type="RETRIEVAL_DOCUMENT"
-
         )
 
         for row, embedding in zip(pending, embeddings):
             document_id, chunk_index, page_number, content = row
             cur.execute(
                 f"""
-
                 INSERT INTO {APP_VECTOR_TABLE} (
                     document_id,
                     chunk_index,
@@ -538,12 +501,10 @@ def migrate_old_chunks():
                     content,
                     embedding
                 )
-
                 VALUES (%s, %s, %s, %s, %s::vector)
                 ON CONFLICT (document_id, chunk_index)
                 DO NOTHING
                 """,
-
                 (
                     document_id,
                     chunk_index,
@@ -559,10 +520,10 @@ def migrate_old_chunks():
     except Exception:
         conn.rollback()
         raise
-
     finally:
         cur.close()
         conn.close()
+
 def sync_n8n_to_documents():
     conn = get_db_connection()
     cur = conn.cursor()
@@ -570,7 +531,7 @@ def sync_n8n_to_documents():
         cur.execute("""
             SELECT DISTINCT metadata->>'source' AS filename,
                    MAX((metadata->>'total_pages')::int) AS total_pages
-            FROM n8n_vectors_gemini_3072
+            FROM n8n_vectors_ollama_768
             WHERE metadata->>'source' IS NOT NULL
             GROUP BY metadata->>'source'
         """)
@@ -602,7 +563,7 @@ def sync_n8n_to_documents():
             existing = cur.fetchone()
             if not existing or not existing[0] or existing[0] in ('Pending', 'General Document', 'Not analyzed', 'Not identified'):
                 cur.execute("""
-                    SELECT text FROM n8n_vectors_gemini_3072
+                    SELECT text FROM n8n_vectors_ollama_768
                     WHERE metadata->>'source' = %s
                     ORDER BY id LIMIT 5
                 """, (filename,))
@@ -650,7 +611,7 @@ def fetch_documents():
         if not docs:
             cur.execute("""
                 SELECT DISTINCT metadata->>'source' AS filename
-                FROM n8n_vectors_gemini_3072
+                FROM n8n_vectors_ollama_768
                 WHERE metadata->>'source' IS NOT NULL
             """)
             n8n_docs = cur.fetchall()
@@ -670,7 +631,7 @@ def delete_document(document_id: int, filename: str):
     cur = conn.cursor()
     try:
         cur.execute(
-            "DELETE FROM n8n_vectors_gemini_3072 WHERE metadata->>'source' = %s OR metadata->>'fileName' = %s",
+            "DELETE FROM n8n_vectors_ollama_768 WHERE metadata->>'source' = %s OR metadata->>'fileName' = %s",
             (filename, filename)
         )
         cur.execute("DELETE FROM documents WHERE id = %s", (document_id,))
@@ -681,7 +642,8 @@ def delete_document(document_id: int, filename: str):
         raise
     finally:
         cur.close()
-        conn.close()       
+        conn.close()
+
 def reanalyze_document(document_id: int, filename: str) -> dict:
     conn = get_db_connection()
     cur = conn.cursor()
@@ -696,7 +658,7 @@ def reanalyze_document(document_id: int, filename: str) -> dict:
 
         if not document_text.strip():
             cur.execute(
-                """SELECT text FROM n8n_vectors_gemini_3072
+                """SELECT text FROM n8n_vectors_ollama_768
                    WHERE metadata->>'source' = %s
                    ORDER BY id LIMIT 20""",
                 (filename,),
@@ -729,10 +691,10 @@ def reanalyze_document(document_id: int, filename: str) -> dict:
     finally:
         cur.close()
         conn.close()
+
 def search_chunks(
     question: str,
     doc_id: Optional[int] = None
-
 ):
     query_embedding = get_embedding(
         question,
@@ -745,7 +707,6 @@ def search_chunks(
 
     try:
         if doc_id is not None:
-
             cur.execute(
                 f"""
                 SELECT
@@ -753,7 +714,6 @@ def search_chunks(
                     d.filename,
                     gc.page_number,
                     gc.embedding <=> %s::vector AS distance
-
                 FROM {APP_VECTOR_TABLE} gc
                 JOIN documents d
                     ON d.id = gc.document_id
@@ -761,28 +721,22 @@ def search_chunks(
                 ORDER BY distance
                 LIMIT %s
                 """,
-
                 (query_vector, doc_id, TOP_K)
-
             )
-
         else:
             cur.execute(
                 f"""
-
                 SELECT
                     gc.content,
                     d.filename,
                     gc.page_number,
                     gc.embedding <=> %s::vector AS distance
-
                 FROM {APP_VECTOR_TABLE} gc
                 JOIN documents d
                     ON d.id = gc.document_id
                 ORDER BY distance
                 LIMIT %s
                 """,
-
                 (query_vector, TOP_K)
             )
 
@@ -796,7 +750,6 @@ def search_chunks(
             })
 
         if doc_id is None:
-
             cur.execute("""
                 SELECT EXISTS (
                     SELECT 1
@@ -804,42 +757,38 @@ def search_chunks(
                     WHERE table_schema = 'public'
                       AND table_name = %s
                 )
-
             """, (N8N_VECTOR_TABLE,))
             n8n_table_exists = cur.fetchone()[0]
+        if n8n_table_exists:
+            cur.execute(f"""
+                SELECT
+                    text,
+                    metadata,
+                    embedding <=> %s::vector AS distance
+                FROM {N8N_VECTOR_TABLE}
+                ORDER BY distance
+                LIMIT %s
+            """, (query_vector, TOP_K))
 
-            if n8n_table_exists:
-                cur.execute(f"""
-                    SELECT
-                        text,
-                        metadata,
-                        embedding <=> %s::vector AS distance
-                    FROM {N8N_VECTOR_TABLE}
-                    ORDER BY distance
-                    LIMIT %s
-
-                """, (query_vector, TOP_K))
-
-                for row in cur.fetchall():
-                    metadata = row[1]
-
-                    if isinstance(metadata, dict):
-                        source = (
-                            metadata.get("source")
-                            or metadata.get("fileName")
-                            or "n8n document"
-                        )
-
-                    else:
-                        source = "n8n document"
-                    results.append({
-                        "content": row[0],
-                        "source": str(source),
-                        "page": None,
-                        "distance": float(row[2]),
-                        "origin": "n8n"
-
-                    })
+            for row in cur.fetchall():
+                metadata = row[1]
+                if isinstance(metadata, dict):
+                    source = (
+                        metadata.get("source")
+                        or metadata.get("fileName")
+                        or "n8n document"
+                    )
+                    page_num = metadata.get("page_number")
+                else:
+                    source = "n8n document"
+                    page_num = None
+                results.append({
+                    "content": row[0],
+                    "source": str(source),
+                    "page": page_num,
+                    "distance": float(row[2]),
+                    "origin": "n8n"
+                })
 
         results.sort(key=lambda item: item["distance"])
         return results[:TOP_K]
@@ -847,7 +796,6 @@ def search_chunks(
     except Exception:
         conn.rollback()
         raise
-
     finally:
         cur.close()
         conn.close()
@@ -856,60 +804,37 @@ def save_chat(
     question: str,
     answer: str,
     doc_ids: List[int]
-
 ):
     conn = get_db_connection()
     cur = conn.cursor()
-
     try:
         cur.execute(
-
             """
             INSERT INTO chat_history (
                 question,
                 answer,
                 source_document_ids
             )
-
             VALUES (%s, %s, %s)
-
             """,
             (question, answer, doc_ids)
-
         )
-
         conn.commit()
-
     finally:
         cur.close()
         conn.close()
 
 def fix_year_value_pairs(context: str) -> str:
     pattern = (
-
         r"(\d[\d,\\.]*\s*(?:mn|%|KT|bn)?)"
         r"\s*(20\d{2})\s+"
         r"(\d[\d,\\.]*\s*(?:mn|%|KT|bn)?)"
         r"\s*(20\d{2})"
-
     )
-
     def replace(match):
         val1, year1, val2, year2 = match.groups()
-
-        return (
-            f"{year1}: {val1.strip()} | "
-            f"{year2}: {val2.strip()}"
-
-        )
-
-    return re.sub(
-        pattern,
-        replace,
-        context,
-        flags=re.IGNORECASE
-
-    )
+        return f"{year1}: {val1.strip()} | {year2}: {val2.strip()}"
+    return re.sub(pattern, replace, context, flags=re.IGNORECASE)
 
 def ask_llm(question: str, context: str) -> str:
     context = fix_year_value_pairs(context)
@@ -968,16 +893,15 @@ ANSWER:
 st.sidebar.header("📤 Upload New PDF")
 st.sidebar.caption("Add a document from any subject or industry.")
 uploaded_file = st.sidebar.file_uploader("Choose a PDF", type=["pdf"])
-#PAGES_PER_BATCH = 20
 PAGES_PER_BATCH = 10
-BATCH_DELAY_SECONDS = 10
+BATCH_DELAY_SECONDS = 2
 
 def delete_n8n_chunks(filename: str):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
         cur.execute(
-            "DELETE FROM n8n_vectors_gemini_3072 WHERE metadata->>'source' = %s",
+            "DELETE FROM n8n_vectors_ollama_768 WHERE metadata->>'source' = %s",
             (filename,),
         )
         conn.commit()
@@ -988,7 +912,7 @@ def delete_n8n_chunks(filename: str):
 def upload_pdf_in_batches(file_bytes: bytes, filename: str) -> int:
     reader = PdfReader(io.BytesIO(file_bytes))
     total_pages = len(reader.pages)
-    delete_n8n_chunks(filename)  # same file dobara upload ho to duplicate na bane
+    delete_n8n_chunks(filename)
     progress = st.sidebar.progress(0.0, text="Uploading...")
 
     for start in range(0, total_pages, PAGES_PER_BATCH):
@@ -1002,23 +926,23 @@ def upload_pdf_in_batches(file_bytes: bytes, filename: str) -> int:
         files = {"data": (filename, buf.getvalue(), "application/pdf")}
         data = {"total_pages": total_pages}
         for attempt in range(3):
-                try:
-                    r = requests.post(N8N_UPLOAD_WEBHOOK_URL, files=files, data=data, timeout=600)
-                    r.raise_for_status()
-                    break
-                except Exception:
-                  if attempt == 2:
+            try:
+                r = requests.post(N8N_UPLOAD_WEBHOOK_URL, files=files, data=data, timeout=600)
+                r.raise_for_status()
+                break
+            except Exception:
+                if attempt == 2:
                     raise
-                  time.sleep(20)
+                time.sleep(5)
         progress.progress(end / total_pages, text=f"Pages {end}/{total_pages} done")
-        time.sleep(BATCH_DELAY_SECONDS) 
+        time.sleep(BATCH_DELAY_SECONDS)
     progress.empty()
     return total_pages
 
 CHUNK_SIZE = 1500
 CHUNK_OVERLAP = 150
-EMBEDDING_BATCH_SIZE = 20
-EMBEDDING_BATCH_DELAY_SECONDS = 4.5
+EMBEDDING_BATCH_SIZE = 25
+EMBEDDING_BATCH_DELAY_SECONDS = 0.1
 
 def ingest_pdf_direct(file_bytes: bytes, filename: str) -> int:
     reader = PdfReader(io.BytesIO(file_bytes))
@@ -1037,7 +961,7 @@ def ingest_pdf_direct(file_bytes: bytes, filename: str) -> int:
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute(
-        "SELECT COUNT(*) FROM n8n_vectors_gemini_3072 WHERE metadata->>'source' = %s",
+        "SELECT COUNT(*) FROM n8n_vectors_ollama_768 WHERE metadata->>'source' = %s",
         (filename,)
     )
     already_done = cur.fetchone()[0] or 0
@@ -1047,7 +971,7 @@ def ingest_pdf_direct(file_bytes: bytes, filename: str) -> int:
         return len(chunks)
 
     progress = st.sidebar.progress(already_done / len(chunks), text=f"Resuming from {already_done}/{len(chunks)}...")
-    STEP = 20
+    STEP = 25
     try:
         for s in range(already_done, len(chunks), STEP):
             part = chunks[s:s + STEP]
@@ -1060,7 +984,7 @@ def ingest_pdf_direct(file_bytes: bytes, filename: str) -> int:
                     "page_number": c["page_number"],
                 }
                 cur.execute(
-                    """INSERT INTO n8n_vectors_gemini_3072 (id, text, metadata, embedding)
+                    """INSERT INTO n8n_vectors_ollama_768 (id, text, metadata, embedding)
                        VALUES (%s, %s, %s::jsonb, %s::vector)""",
                     (str(uuid.uuid4()), c["content"], json.dumps(meta), vector_literal(e)),
                 )
@@ -1077,7 +1001,6 @@ def ingest_pdf_direct(file_bytes: bytes, filename: str) -> int:
     conn.close()
     progress.empty()
     return len(chunks)
-
 import requests
 if uploaded_file is not None and st.sidebar.button("Ingest PDF", type="primary"):
     try:

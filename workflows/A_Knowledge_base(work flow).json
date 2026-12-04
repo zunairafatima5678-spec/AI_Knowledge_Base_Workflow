@@ -1,0 +1,501 @@
+{
+  "name": "A_Knowledge_base(work flow)",
+  "nodes": [
+    {
+      "parameters": {
+        "operation": "pdf",
+        "options": {
+          "joinPages": false
+        }
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        448,
+        -240
+      ],
+      "id": "11c23ce7-0046-49e4-bd33-ffbafbd1e97f",
+      "name": "Extract from File"
+    },
+    {
+      "parameters": {
+        "mode": "insert",
+        "tableName": "n8n_vectors_ollama_768",
+        "embeddingBatchSize": 20,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePGVector",
+      "typeVersion": 1.4,
+      "position": [
+        1600,
+        -320
+      ],
+      "id": "70a9f027-ae59-4495-bcab-808e01f86537",
+      "name": "Postgres PGVector Store",
+      "credentials": {
+        "postgres": {
+          "id": "IHlKch3zW9caaK7s",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsonMode": "expressionData",
+        "jsonData": "={{$json.pageContent}}",
+        "textSplittingMode": "custom",
+        "options": {
+          "metadata": {
+            "metadataValues": [
+              {
+                "name": "source",
+                "value": "={{$json.metadata.source}}"
+              },
+              {
+                "name": "subject",
+                "value": "={{$json.metadata.subject}}"
+              },
+              {
+                "name": "total_pages",
+                "value": "={{$json.metadata.total_pages}}"
+              },
+              {
+                "name": "page_number",
+                "value": "={{ $json.metadata.page_number }}"
+              }
+            ]
+          }
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.documentDefaultDataLoader",
+      "typeVersion": 1.1,
+      "position": [
+        1696,
+        -48
+      ],
+      "id": "f11437c3-d4fc-49bc-baf4-ae889410583d",
+      "name": "Default Data Loader"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{$json.body.chatInput || $json.chatInput || $json.body.question || $json.question}}",
+        "options": {
+          "systemMessage": "=You are a document assistant. Answer only from the provided document context.\nThe user has selected one document: {{$('Webhook').first().json.body.filename}}.\nSearch results come only from this document. If the question is about a different company or topic that is not in this document, say it is not available in the selected document. Do not use outside knowledge.\nRead tables carefully. Never make up numbers.\nWhen you call Postgres_PGVector_Store tool, always use parameter name \"input\", never use \"query\". Call the search tool at most 2 times per question.\nAlways pass the full user question as a non-empty \"input\" string.\nIf the search returns nothing, answer that it is not available in the selected document. Do not retry again and again."
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        -192,
+        848
+      ],
+      "id": "eb7cb305-cbd4-4f8f-8340-646c0b4d5129",
+      "name": "AI Agent"
+    },
+    {
+      "parameters": {
+        "mode": "retrieve-as-tool",
+        "toolDescription": "Search company annual report data to answer questions",
+        "tableName": "n8n_vectors_ollama_768",
+        "topK": 15,
+        "useReranker": true,
+        "options": {
+          "metadata": {
+            "metadataValues": [
+              {
+                "name": "=source",
+                "value": "={{ $('Webhook').first().json.body.filename }}"
+              }
+            ]
+          }
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePGVector",
+      "typeVersion": 1.4,
+      "position": [
+        -32,
+        1152
+      ],
+      "id": "5a41d48a-9fe1-462f-b9a9-49877642388c",
+      "name": "Postgres PGVector Store1",
+      "credentials": {
+        "postgres": {
+          "id": "IHlKch3zW9caaK7s",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "2e173a67-3ed7-4fea-b51b-65c52b710c2e",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        -640,
+        1008
+      ],
+      "id": "f2558327-7357-4534-9aed-f6784007b4f3",
+      "name": "Webhook",
+      "webhookId": "2e173a67-3ed7-4fea-b51b-65c52b710c2e"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "d948599a-f16d-4081-a420-f8cab3856436",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        208,
+        -208
+      ],
+      "id": "e3b5c7fa-1723-4667-bb72-401b6c42c6ab",
+      "name": "Webhook1",
+      "webhookId": "d948599a-f16d-4081-a420-f8cab3856436"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "fff545cc-9f28-48a4-b95e-0ad310843356",
+              "name": "=pageContent",
+              "value": "={{ $json.text.replace(/[\\u0000-\\u001F\\u007F-\\u009F\\uE000-\\uF8FF\\uFFFD]/g, ' ').replace(/\\s+/g, ' ').trim() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        640,
+        -192
+      ],
+      "id": "cdf534d1-df91-44df-b82b-bcb5be3e383f",
+      "name": "Edit Fields"
+    },
+    {
+      "parameters": {
+        "jsCode": "let fileName = \"unknown.pdf\";\ntry {\n  const wb = $('Webhook1').first();\n  if (wb.binary && wb.binary.data && wb.binary.data.fileName) {\n    fileName = wb.binary.data.fileName;\n  }\n} catch (e) {}\n\nlet totalPages = 0;\ntry {\n  const w = $('Webhook1').first().json;\n  if (w.body && w.body.total_pages) totalPages = parseInt(w.body.total_pages);\n  else if (w.query && w.query.total_pages) totalPages = parseInt(w.query.total_pages);\n  else if (w.total_pages) totalPages = parseInt(w.total_pages);\n} catch (e) {}\n\nreturn $input.all().map((item, index) => {\n  return {\n    json: {\n      pageContent: item.json.pageContent,\n      pdf_name: fileName,\n      page_number: index + 1,\n      metadata: {\n        ...(item.json.metadata || {}),\n        source: fileName,\n        total_pages: totalPages,\n        page_number: index + 1,\n        subject: \"Pending\"\n      }\n    }\n  };\n});\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -208
+      ],
+      "id": "85d2c2ba-5b81-41e5-9de1-b0e987e2a718",
+      "name": "Code in JavaScript"
+    },
+    {
+      "parameters": {
+        "chunkSize": 1500,
+        "chunkOverlap": 150,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter",
+      "typeVersion": 1,
+      "position": [
+        1792,
+        128
+      ],
+      "id": "1c476c4a-0379-4c1f-8294-80094e8eb3e6",
+      "name": "Recursive Character Text Splitter"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        -208,
+        1200
+      ],
+      "id": "ec9915f1-0fa5-43dd-9f23-5d9ce7e3500f",
+      "name": "Google Gemini Chat Model",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "fBgTMFhAv9CyWicR",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "batchSize": 15,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1120,
+        -288
+      ],
+      "id": "1e69ce03-e58b-4fb7-a224-9af2b2bf5b16",
+      "name": "Loop Over Items"
+    },
+    {
+      "parameters": {
+        "amount": 2
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2304,
+        192
+      ],
+      "id": "3fb8ccf0-ddc0-4150-ae05-9888326153e7",
+      "name": "Wait",
+      "webhookId": "19788c0a-c6a5-42aa-8ec8-21efec2d22b1"
+    },
+    {
+      "parameters": {
+        "topN": 5
+      },
+      "type": "@n8n/n8n-nodes-langchain.rerankerCohere",
+      "typeVersion": 1,
+      "position": [
+        256,
+        1360
+      ],
+      "id": "01139e6a-e441-4b56-8e64-57b63e20fbf0",
+      "name": "Reranker Cohere",
+      "credentials": {
+        "cohereApi": {
+          "id": "5emKQMZ4cUFKTXag",
+          "name": "Cohere account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "nomic-embed-text:latest"
+      },
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOllama",
+      "typeVersion": 1,
+      "position": [
+        1440,
+        16
+      ],
+      "id": "0794d331-4fae-40e7-9ae8-1b04312d04cd",
+      "name": "Embeddings Ollama",
+      "credentials": {
+        "ollamaApi": {
+          "id": "AEQ1oCCcbV01UQHs",
+          "name": "Ollama account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "nomic-embed-text:latest"
+      },
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOllama",
+      "typeVersion": 1,
+      "position": [
+        32,
+        1392
+      ],
+      "id": "aaa9cead-f5fe-402d-9be7-fafb31308101",
+      "name": "Embeddings Ollama1",
+      "credentials": {
+        "ollamaApi": {
+          "id": "AEQ1oCCcbV01UQHs",
+          "name": "Ollama account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Extract from File": {
+      "main": [
+        [
+          {
+            "node": "Edit Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Default Data Loader": {
+      "ai_document": [
+        [
+          {
+            "node": "Postgres PGVector Store",
+            "type": "ai_document",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres PGVector Store1": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook1": {
+      "main": [
+        [
+          {
+            "node": "Extract from File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Edit Fields": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recursive Character Text Splitter": {
+      "ai_textSplitter": [
+        [
+          {
+            "node": "Default Data Loader",
+            "type": "ai_textSplitter",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Items": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Postgres PGVector Store",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reranker Cohere": {
+      "ai_reranker": [
+        [
+          {
+            "node": "Postgres PGVector Store1",
+            "type": "ai_reranker",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres PGVector Store": {
+      "main": [
+        [
+          {
+            "node": "Wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings Ollama": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Postgres PGVector Store",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings Ollama1": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Postgres PGVector Store1",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "d90777af-8e42-4c3d-a1cf-2d93c104f07e",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "08754630d716a4ba22bfc2ce11192c3e2abcf5c5064ee2923e5056c40e0b1838"
+  },
+  "nodeGroups": [],
+  "id": "BXjcABJuGQ2S4tFm",
+  "tags": []
+}
